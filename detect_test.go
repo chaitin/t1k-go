@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 
 	"github.com/chaitin/t1k-go/detection"
+	"github.com/chaitin/t1k-go/t1k"
 
 	"github.com/chaitin/t1k-go/misc"
 )
@@ -89,4 +91,85 @@ func TestReadDetectResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("%v\n", ret)
+}
+
+func TestWriteDetectionRequestBodyNotEmpty(t *testing.T) {
+	sReq := "POST /form.php?id=3 HTTP/1.1\r\n" +
+		"Host: a.com\r\n" +
+		"Content-Length: 40\r\n" +
+		"Content-Type: application/json\r\n\r\n" +
+		"{\"name\": \"youcai\", \"password\": \"******\"}"
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewBuffer([]byte(sReq))))
+	bodySize := len([]byte("{\"name\": \"youcai\", \"password\": \"******\"}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dc := detection.New()
+	detReq := detection.MakeHttpRequestInCtx(req, dc)
+
+	var buf bytes.Buffer
+	err = writeDetectionRequest(&buf, detReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt to read the body again
+	bodyRc := req.Body
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(bodyRc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if int64(len(body)) != int64(bodySize) {
+		t.Errorf("Expected body size %d, got %d", bodySize, len(body))
+	}
+
+	expectedBody := []byte("{\"name\": \"youcai\", \"password\": \"******\"}")
+	if !bytes.Equal(body, expectedBody) {
+		t.Errorf("Expected body %s, got %s", expectedBody, body)
+	}
+}
+
+func TestReadDetectResultBotFields(t *testing.T) {
+	// Build a fake engine response with TAG_BOT_QUERY and TAG_BOT_BODY sections.
+	var buf bytes.Buffer
+	sections := []struct {
+		tag  t1k.Tag
+		data []byte
+	}{
+		{t1k.TAG_HEADER, []byte{'.'}},
+		{t1k.TAG_BOT_QUERY, []byte("bot-query-payload")},
+		{t1k.TAG_BOT_BODY, []byte("bot-body-payload")},
+	}
+	for i, s := range sections {
+		tag := s.tag
+		if i == 0 {
+			tag |= t1k.MASK_FIRST
+		}
+		if i == len(sections)-1 {
+			tag |= t1k.MASK_LAST
+		}
+		sec := t1k.MakeSimpleSection(tag, s.data)
+		if err := t1k.WriteSection(sec, &buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := readDetectionResult(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.BotDetected() {
+		t.Error("expected BotDetected true")
+	}
+	if string(result.BotQuery) != "bot-query-payload" {
+		t.Errorf("BotQuery wrong: %q", result.BotQuery)
+	}
+	if string(result.BotBody) != "bot-body-payload" {
+		t.Errorf("BotBody wrong: %q", result.BotBody)
+	}
 }

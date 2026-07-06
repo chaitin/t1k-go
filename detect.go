@@ -26,13 +26,14 @@ func writeDetectionRequest(w io.Writer, req detection.Request) error {
 	}
 	{
 		bodySize, bodyReadCloser, err := req.Body()
-		if err == nil {
-			defer bodyReadCloser.Close()
-			sec := t1k.MakeReaderSection(t1k.TAG_BODY, bodySize, bodyReadCloser)
-			err = t1k.WriteSection(sec, w)
-			if err != nil {
-				return err
-			}
+		if err != nil {
+			return err
+		}
+		defer bodyReadCloser.Close()
+		sec := t1k.MakeReaderSection(t1k.TAG_BODY, bodySize, bodyReadCloser)
+		err = t1k.WriteSection(sec, w)
+		if err != nil {
+			return err
 		}
 	}
 	{
@@ -134,7 +135,7 @@ func readDetectionResult(r io.Reader) (*detection.Result, error) {
 		switch tag {
 		case t1k.TAG_HEADER:
 			if len(buf.Bytes()) != 1 {
-				return fmt.Errorf("len(T1K_HEADER) != 1")
+				return fmt.Errorf("len(T1K_HEADER) != 1, got %d", len(buf.Bytes()))
 			}
 			ret.Head = buf.Bytes()[0]
 		case t1k.TAG_BODY:
@@ -151,6 +152,10 @@ func readDetectionResult(r io.Reader) (*detection.Result, error) {
 			ret.Cookie = buf.Bytes()
 		case t1k.TAG_WEB_LOG:
 			ret.WebLog = buf.Bytes()
+		case t1k.TAG_BOT_QUERY:
+			ret.BotQuery = buf.Bytes()
+		case t1k.TAG_BOT_BODY:
+			ret.BotBody = buf.Bytes()
 		}
 		return nil
 	}
