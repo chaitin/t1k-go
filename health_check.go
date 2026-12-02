@@ -1,19 +1,21 @@
 package t1k
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"time"
 )
 
 type HealthCheckConfig struct {
-	Interval            int64    // default 1s
-	HealthThreshold     int64    // default 5
-	UnhealthThreshold   int64    // default 3
-	Addresses           []string // like ['1.1.1.1:80', '1.1.1.2:8000']
-	Timeout             int64    // default 3000 millisecond
+	Interval            int64 // seconds, default 1
+	HealthThreshold     int64 // default 5
+	UnhealthThreshold   int64 // default 3
+	Addresses           []string
+	Timeout             int64 // milliseconds, default 3000
 	HealthCheckProtocol string
 	EnableTLS           bool
 }
-
 type HealthCheckStats struct {
 	Count           uint64
 	ErrorCount      int64
@@ -21,12 +23,18 @@ type HealthCheckStats struct {
 	LatestErrorInfo string
 	Status          string
 }
-
 type HealthCheckService struct {
 	healthCheckConfig *HealthCheckConfig
-	Stats             *HealthCheckStats
-	exitChan          chan bool
-	configChan        chan *HealthCheckConfig
+	// Stats is retained for compatibility. Use HealthCheckStats for concurrent reads.
+	Stats      *HealthCheckStats
+	configChan chan *HealthCheckConfig
+	exitChan   chan struct{}
+	doneChan   chan struct{}
+	mu         sync.RWMutex
+	running    bool
+	closeOnce  sync.Once
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 const (
@@ -34,181 +42,167 @@ const (
 	HealthCheckStoppedStatus = "stopped"
 )
 
-// IsHealth return  health check result
 func (hcs *HealthCheckService) IsHealth() bool {
-	if hcs.Stats.ErrorCount > hcs.healthCheckConfig.UnhealthThreshold {
-		return false
-	}
-	// from unhealth to health
-	if hcs.Stats.ErrorCount < 0 {
-		return false
-	}
-	if hcs.Stats.Panic {
-		return false
-	}
-	return true
+	hcs.mu.RLock()
+	defer hcs.mu.RUnlock()
+	return hcs.healthCheckConfig != nil && !hcs.Stats.Panic &&
+		hcs.Stats.ErrorCount >= 0 && hcs.Stats.ErrorCount <= hcs.healthCheckConfig.UnhealthThreshold
 }
-
-// HealthDetailInfo return health check result with detail info
 func (hcs *HealthCheckService) HealthDetailInfo() string {
+	hcs.mu.RLock()
+	defer hcs.mu.RUnlock()
 	return hcs.Stats.LatestErrorInfo
 }
-
-// HealthCheckStats return health check stats
 func (hcs *HealthCheckService) HealthCheckStats() HealthCheckStats {
+	hcs.mu.RLock()
+	defer hcs.mu.RUnlock()
 	return *hcs.Stats
 }
-
-// UpdateConfig trigger the health check or update health check config
 func (hcs *HealthCheckService) UpdateConfig(config *HealthCheckConfig) error {
-	healthCheck := &HealthCheckConfig{}
-	if config.Interval <= 0 {
-		healthCheck.Interval = 1
-	} else {
-		healthCheck.Interval = config.Interval
+	if config == nil {
+		return errors.New("nil health check config")
 	}
-
-	if config.UnhealthThreshold <= 0 {
-		healthCheck.UnhealthThreshold = 3
-	} else {
-		healthCheck.UnhealthThreshold = config.UnhealthThreshold
+	next := *config
+	next.Addresses = append([]string(nil), config.Addresses...)
+	if next.Interval <= 0 {
+		next.Interval = 1
 	}
-
-	if config.HealthThreshold <= 0 {
-		healthCheck.HealthThreshold = 5
-	} else {
-		healthCheck.HealthThreshold = config.HealthThreshold
+	if next.UnhealthThreshold <= 0 {
+		next.UnhealthThreshold = 3
 	}
-
-	if config.Timeout <= 0 {
-		healthCheck.Timeout = 3000
+	if next.HealthThreshold <= 0 {
+		next.HealthThreshold = 5
 	}
-
-	healthCheck.Addresses = config.Addresses
-	healthCheck.HealthCheckProtocol = config.HealthCheckProtocol
-	healthCheck.EnableTLS = config.EnableTLS
-	hcs.configChan <- healthCheck
-	return nil
+	if next.Timeout <= 0 {
+		next.Timeout = 3000
+	}
+	select {
+	case <-hcs.exitChan:
+		return errors.New("health check closed")
+	default:
+	}
+	select {
+	case <-hcs.exitChan:
+		return errors.New("health check closed")
+	case hcs.configChan <- &next:
+		return nil
+	}
 }
-
-// current support t1k protocol
 func (hcs *HealthCheckService) GetHealthCheckProtocol() string {
+	hcs.mu.RLock()
+	defer hcs.mu.RUnlock()
+	if hcs.healthCheckConfig == nil {
+		return ""
+	}
 	return hcs.healthCheckConfig.HealthCheckProtocol
 }
-
 func (hcs *HealthCheckService) CaclErrorCount(ok bool, info string) {
-	//         unhealth    |    health    unhealth
-	// ____________________0____________x______________->
-	//-                           UnhealthThreshold     +
-	// ErrorCount == 0 is health
-	// 0 < ErrorCount <= UnhealthThreshold is health
-	// ErrorCount > UnhealthThreshold is unhealth
-	// ErrorCount < 0 is unhealth
-
+	hcs.mu.Lock()
+	defer hcs.mu.Unlock()
+	if hcs.healthCheckConfig == nil {
+		return
+	}
 	if !ok {
-		// already in unhealth, reset
 		if hcs.Stats.ErrorCount < 0 {
 			hcs.Stats.ErrorCount = -hcs.healthCheckConfig.HealthThreshold
 		} else {
-			hcs.Stats.ErrorCount += 1
+			hcs.Stats.ErrorCount++
 			hcs.Stats.LatestErrorInfo = info
 			if hcs.Stats.ErrorCount > hcs.healthCheckConfig.UnhealthThreshold {
-				// in unhealth
 				hcs.Stats.ErrorCount = -hcs.healthCheckConfig.HealthThreshold
 			}
 		}
 	} else {
-		// from unhealth to health
 		if hcs.Stats.ErrorCount < 0 {
-			hcs.Stats.ErrorCount += 1
-		} else if hcs.Stats.ErrorCount-1 < 0 { // health
-			hcs.Stats.ErrorCount = 0
+			hcs.Stats.ErrorCount++
 		} else {
-			hcs.Stats.ErrorCount = 0 //health, reset
+			hcs.Stats.ErrorCount = 0
 		}
 		hcs.Stats.LatestErrorInfo = ""
 	}
 }
-
 func (hcs *HealthCheckService) ClearStats() {
-	hcs.Stats.Count = 0
-	hcs.Stats.ErrorCount = 0
-	hcs.Stats.LatestErrorInfo = ""
-	hcs.Stats.Panic = false
-	hcs.Stats.Status = HealthCheckStoppedStatus
+	hcs.mu.Lock()
+	defer hcs.mu.Unlock()
+	*hcs.Stats = HealthCheckStats{Status: HealthCheckStoppedStatus}
 }
 
-// Run start a health check go routine.
-// If you want health check enable, need invoke UpdateConfig to trigger.
+// Run waits for configuration and exits even if Close precedes configuration.
+// Only one invocation owns the worker; later invocations return immediately.
 func (hcs *HealthCheckService) Run() error {
-	defer func() {
-		if r := recover(); r != nil {
-			// panic need rerun NewHealthCheckService to recover
-			hcs.Stats.Panic = true
-			hcs.Stats.Status = HealthCheckStoppedStatus
-		}
-	}()
-
-	for {
-		config := <-hcs.configChan
-		if hcs.healthCheckConfig != nil {
-			// only single Run instance
-			return nil
-		}
-		hcs.healthCheckConfig = config
-		if hcs.healthCheckConfig != nil {
-			break
-		}
-	}
-rerun:
-
-	hcs.ClearStats()
-	hcs.Stats.Status = HealthCheckRunningStatus
-
-	// init protocol instance
-	var protocolIns HCProtocol
-	switch hcs.healthCheckConfig.HealthCheckProtocol {
-	case HEALTH_CHECK_T1K_PROTOCOL:
-		protocolIns = NewT1KProtocol(hcs.healthCheckConfig.Addresses, hcs.healthCheckConfig.Timeout)
-	case HEALTH_CHECK_HTTP_PROTOCOL:
-		protocolIns = NewHTTPProtocol(hcs.healthCheckConfig.Addresses, hcs.healthCheckConfig.Timeout, hcs.healthCheckConfig.EnableTLS)
+	hcs.mu.Lock()
+	select {
+	case <-hcs.exitChan:
+		hcs.mu.Unlock()
+		return nil
 	default:
-		protocolIns = NewT1KProtocol(hcs.healthCheckConfig.Addresses, hcs.healthCheckConfig.Timeout)
 	}
-
-	tricker := time.NewTicker(time.Duration(hcs.healthCheckConfig.Interval) * time.Second)
+	if hcs.running {
+		hcs.mu.Unlock()
+		return nil
+	}
+	hcs.running = true
+	hcs.mu.Unlock()
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+		hcs.mu.Lock()
+		if recover() != nil {
+			hcs.Stats.Panic = true
+		}
+		hcs.Stats.Status = HealthCheckStoppedStatus
+		hcs.mu.Unlock()
+		close(hcs.doneChan)
+	}()
+	var ticks <-chan time.Time
+	var config *HealthCheckConfig
 	for {
 		select {
-		case <-tricker.C:
-			hcs.Stats.Count += 1
-			ok, info := protocolIns.Check()
-			hcs.CaclErrorCount(ok, info)
-		case config := <-hcs.configChan:
-			hcs.healthCheckConfig = config
-			goto rerun
 		case <-hcs.exitChan:
 			hcs.ClearStats()
 			return nil
+		case config = <-hcs.configChan:
+			if ticker != nil {
+				ticker.Stop()
+			}
+			ticker = time.NewTicker(time.Duration(config.Interval) * time.Second)
+			ticks = ticker.C
+			hcs.mu.Lock()
+			hcs.healthCheckConfig = config
+			*hcs.Stats = HealthCheckStats{Status: HealthCheckRunningStatus}
+			hcs.mu.Unlock()
+		case <-ticks:
+			hcs.mu.Lock()
+			hcs.Stats.Count++
+			hcs.mu.Unlock()
+			var ok bool
+			var info string
+			if config.HealthCheckProtocol == HEALTH_CHECK_HTTP_PROTOCOL {
+				ok, info = NewHTTPProtocol(config.Addresses, config.Timeout, config.EnableTLS).CheckContext(hcs.ctx)
+			} else {
+				ok, info = NewT1KProtocol(config.Addresses, config.Timeout).CheckContext(hcs.ctx)
+			}
+			hcs.CaclErrorCount(ok, info)
 		}
 	}
 }
-
 func (hcs *HealthCheckService) Close() {
-	hcs.exitChan <- true
-	close(hcs.exitChan)
-
-	close(hcs.configChan)
-}
-
-// NewHealthCheckService create new HealthCheckService for health check.
-// After create new health check service, invoke UpdateConfig to update health check
-func NewHealthCheckService() (*HealthCheckService, error) {
-	healthCheckStats := &HealthCheckStats{}
-
-	healthCheckService := &HealthCheckService{
-		Stats:      healthCheckStats,
-		configChan: make(chan *HealthCheckConfig, 1),
-		exitChan:   make(chan bool, 1),
+	hcs.closeOnce.Do(func() { hcs.cancel(); close(hcs.exitChan) })
+	hcs.mu.RLock()
+	running := hcs.running
+	hcs.mu.RUnlock()
+	if running {
+		<-hcs.doneChan
 	}
-	return healthCheckService, nil
+}
+func NewHealthCheckService() (*HealthCheckService, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &HealthCheckService{
+		Stats:      &HealthCheckStats{Status: HealthCheckStoppedStatus},
+		configChan: make(chan *HealthCheckConfig, 1),
+		exitChan:   make(chan struct{}), doneChan: make(chan struct{}),
+		ctx: ctx, cancel: cancel,
+	}, nil
 }

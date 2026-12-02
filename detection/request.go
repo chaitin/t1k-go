@@ -34,6 +34,9 @@ func MakeHttpRequestInCtx(req *http.Request, dc *DetectionContext) *HttpRequest 
 		req: req,
 		dc:  dc,
 	}
+	if dc == nil {
+		return ret
+	}
 	dc.Request = ret
 
 	if dc.ReqBeginTime == 0 {
@@ -86,6 +89,9 @@ func (r *HttpRequest) GetRemotePort() (uint16, error) {
 }
 
 func (r *HttpRequest) Header() ([]byte, error) {
+	if r == nil || r.req == nil || r.req.URL == nil {
+		return nil, fmt.Errorf("missing HTTP request or URL")
+	}
 	var buf bytes.Buffer
 	proto := r.req.Proto
 	if r.dc != nil {
@@ -116,11 +122,14 @@ func (r *HttpRequest) Header() ([]byte, error) {
 }
 
 func (r *HttpRequest) Body() (uint32, io.ReadCloser, error) {
-	bodyBytes, err := io.ReadAll(r.req.Body)
+	if r == nil || r.req == nil {
+		return 0, nil, fmt.Errorf("missing HTTP request")
+	}
+	bodyBytes, replay, err := readBody(r.req.Body)
+	r.req.Body = replay
 	if err != nil {
 		return 0, nil, err
 	}
-	r.req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	return uint32(len(bodyBytes)), io.NopCloser(bytes.NewReader(bodyBytes)), nil
 }
 

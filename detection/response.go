@@ -27,16 +27,25 @@ func MakeHttpResponseInCtx(rsp *http.Response, dc *DetectionContext) *HttpRespon
 		rsp: rsp,
 		dc:  dc,
 	}
+	if dc == nil {
+		return ret
+	}
 	dc.Response = ret
 	dc.RspBeginTime = misc.Now()
 	return ret
 }
 
 func (r *HttpResponse) RequestHeader() ([]byte, error) {
+	if r == nil || r.dc == nil || r.dc.Request == nil {
+		return nil, fmt.Errorf("missing request context for response detection")
+	}
 	return r.dc.Request.Header()
 }
 
 func (r *HttpResponse) Header() ([]byte, error) {
+	if r == nil || r.rsp == nil {
+		return nil, fmt.Errorf("missing HTTP response")
+	}
 	var buf bytes.Buffer
 	statusLine := fmt.Sprintf("HTTP/1.1 %s\n", r.rsp.Status)
 	_, err := buf.Write([]byte(statusLine))
@@ -55,18 +64,27 @@ func (r *HttpResponse) Header() ([]byte, error) {
 }
 
 func (r *HttpResponse) Body() (uint32, io.ReadCloser, error) {
-	bodyBytes, err := io.ReadAll(r.rsp.Body)
-	if err != nil {
-		return 0, nil, misc.ErrorWrapf(err, "get body size %d", len(bodyBytes))
+	if r == nil || r.rsp == nil {
+		return 0, nil, fmt.Errorf("missing HTTP response")
 	}
-	r.rsp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	bodyBytes, replay, err := readBody(r.rsp.Body)
+	r.rsp.Body = replay
+	if err != nil {
+		return 0, nil, err
+	}
 	return uint32(len(bodyBytes)), io.NopCloser(bytes.NewReader(bodyBytes)), nil
 }
 
 func (r *HttpResponse) Extra() ([]byte, error) {
+	if r == nil || r.dc == nil {
+		return nil, fmt.Errorf("missing response detection context")
+	}
 	return GenResponseExtra(r.dc), nil
 }
 
 func (r *HttpResponse) T1KContext() ([]byte, error) {
+	if r == nil || r.dc == nil {
+		return nil, fmt.Errorf("missing response detection context")
+	}
 	return r.dc.T1KContext, nil
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -14,172 +15,119 @@ const (
 	HEALTH_CHECK_HTTP_PROTOCOL = "http"
 )
 
-type HCProtocol interface {
-	Check() (bool, string)
-}
-
+type HCProtocol interface{ Check() (bool, string) }
 type T1KProtocol struct {
 	Addresses []string
-	Timeout   int64 // Millisecond
+	Timeout   int64
 }
-
 type T1kHealthCheckResult struct {
 	OK     bool
 	Server string
 	Info   string
 }
-
-func (t1kProto *T1KProtocol) checkSingle(ctx context.Context, address string, results chan T1kHealthCheckResult) {
-	result := T1kHealthCheckResult{}
-
-	conn, err := net.Dial("tcp", address)
-	if err != nil {
-		result.OK = false
-		result.Info = err.Error()
-		return
-	}
-	defer conn.Close()
-	result.Server = address
-
-	err = DoHeartbeat(conn)
-	if err != nil {
-		result.OK = false
-		result.Info = err.Error()
-	} else {
-		result.OK = true
-	}
-
-	select {
-	case <-ctx.Done():
-		result.OK = false
-		result.Info = "health check timeout"
-		results <- result
-	case results <- result:
-	}
-}
-
-func (t1kProto *T1KProtocol) Check() (bool, string) {
-	addressesNum := len(t1kProto.Addresses)
-	if addressesNum == 0 {
-		return false, "not available address"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(t1kProto.Timeout))
-	defer cancel()
-
-	results := make(chan T1kHealthCheckResult, addressesNum)
-	for i := 0; i < addressesNum; i++ {
-		go t1kProto.checkSingle(ctx, t1kProto.Addresses[i], results)
-	}
-
-	successNum := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return false, "health check timeout"
-		case result := <-results:
-			if result.OK {
-				successNum++
-				if successNum == addressesNum {
-					return true, ""
-				}
-			} else {
-				return false, fmt.Sprintf("server %s health check error: %s", result.Server, result.Info)
-			}
-		}
-	}
-}
-
-func NewT1KProtocol(addresses []string, timeout int64) *T1KProtocol {
-	return &T1KProtocol{
-		Addresses: addresses,
-		Timeout:   timeout,
-	}
-}
-
 type HTTPProtocol struct {
 	Addresses []string
-	Timeout   int64 // Millisecond
+	Timeout   int64
 }
+type HTTPHealthCheckResult = T1kHealthCheckResult
 
-type HTTPHealthCheckResult struct {
-	OK     bool
-	Server string
-	Info   string
-}
-
-func (httpProto *HTTPProtocol) checkSingle(ctx context.Context, address string, results chan HTTPHealthCheckResult) {
-	result := HTTPHealthCheckResult{}
-	resp, err := http.Get(address)
-	if err != nil {
-		result.OK = false
-		result.Info = err.Error()
-		return
-	}
-	defer resp.Body.Close()
-	result.Server = address
-	if resp.StatusCode != http.StatusOK {
-		result.OK = false
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			result.Info = "response code is not 200 and cannot get result."
-		}
-		result.Info = string(body[:])
-	} else {
-		result.OK = true
-	}
-
-	select {
-	case <-ctx.Done():
-		result.OK = false
-		result.Info = fmt.Sprintf("health check timeout for %s", address)
-		results <- result
-	case results <- result:
-	}
-}
-
-func (httpProto *HTTPProtocol) Check() (bool, string) {
-	addressesNum := len(httpProto.Addresses)
-	if addressesNum == 0 {
+// checkHealthAddresses cancels and joins every probe, including after early failure.
+func checkHealthAddresses(parent context.Context, addresses []string, timeout int64, check func(context.Context, string) error) (bool, string) {
+	if len(addresses) == 0 {
 		return false, "not available address"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(httpProto.Timeout))
-	defer cancel()
-
-	results := make(chan HTTPHealthCheckResult, addressesNum)
-	for i := 0; i < addressesNum; i++ {
-		go httpProto.checkSingle(ctx, httpProto.Addresses[i], results)
+	if timeout <= 0 {
+		timeout = 3000
 	}
-
-	successNum := 0
-	for {
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Millisecond)
+	results := make(chan T1kHealthCheckResult, len(addresses))
+	var workers sync.WaitGroup
+	for _, address := range addresses {
+		workers.Add(1)
+		go func(address string) {
+			defer workers.Done()
+			err := check(ctx, address)
+			result := T1kHealthCheckResult{OK: err == nil, Server: address}
+			if err != nil {
+				result.Info = err.Error()
+			}
+			results <- result
+		}(address)
+	}
+	defer workers.Wait()
+	defer cancel()
+	for range addresses {
 		select {
 		case <-ctx.Done():
-			return false, "health check timeout"
+			return false, ctx.Err().Error()
 		case result := <-results:
-			if result.OK {
-				successNum++
-				if successNum == addressesNum {
-					return true, ""
-				}
-			} else {
+			if !result.OK {
 				return false, fmt.Sprintf("server %s health check error: %s", result.Server, result.Info)
 			}
 		}
 	}
+	return true, ""
 }
-
-func NewHTTPProtocol(addresses []string, timeout int64, enableTLS bool) *HTTPProtocol {
-	healthCheckURL := []string{}
-	for _, address := range addresses {
-		scheme := "http"
-		if enableTLS {
-			scheme = "https"
+func (p *T1KProtocol) Check() (bool, string) { return p.CheckContext(context.Background()) }
+func (p *T1KProtocol) CheckContext(ctx context.Context) (bool, string) {
+	return checkHealthAddresses(ctx, p.Addresses, p.Timeout, func(ctx context.Context, address string) error {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return err
 		}
-		urlPath := fmt.Sprintf("%s://%s/stat", scheme, address)
-		healthCheckURL = append(healthCheckURL, urlPath)
+		defer conn.Close()
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetDeadline(deadline); err != nil {
+				return err
+			}
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			select {
+			case <-ctx.Done():
+				conn.Close()
+			case <-stop:
+			}
+		}()
+		defer func() { close(stop); <-done }()
+		return DoHeartbeat(conn)
+	})
+}
+func NewT1KProtocol(addresses []string, timeout int64) *T1KProtocol {
+	return &T1KProtocol{Addresses: append([]string(nil), addresses...), Timeout: timeout}
+}
+func (p *HTTPProtocol) Check() (bool, string) { return p.CheckContext(context.Background()) }
+func (p *HTTPProtocol) CheckContext(ctx context.Context) (bool, string) {
+	return checkHealthAddresses(ctx, p.Addresses, p.Timeout, func(ctx context.Context, address string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, body)
+		}
+		return nil
+	})
+}
+func NewHTTPProtocol(addresses []string, timeout int64, enableTLS bool) *HTTPProtocol {
+	scheme := "http"
+	if enableTLS {
+		scheme = "https"
 	}
-	return &HTTPProtocol{
-		Addresses: healthCheckURL,
-		Timeout:   timeout,
+	urls := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		urls = append(urls, fmt.Sprintf("%s://%s/stat", scheme, address))
 	}
+	return &HTTPProtocol{Addresses: urls, Timeout: timeout}
 }

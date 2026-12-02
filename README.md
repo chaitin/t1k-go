@@ -2,4 +2,66 @@
 
 Go implementation of the T1K protocol for [Chaitin/SafeLine](https://github.com/chaitin/safeline) Web Application Firewall.
 
+## Detection and shutdown
+
+Existing detection methods remain available. HTTP detection uses the request's
+context; the other legacy methods use a 60-second default budget. New
+`DetectHttpRequestWithContext`, `DetectRequestWithContext`,
+`DetectRequestInCtxWithContext`, `DetectResponseInCtxWithContext` and
+`DetectWithContext` methods accept an execution context separately from the
+protocol's `detection.DetectionContext`. An explicit caller deadline is preserved.
+
+```go
+server, err := t1k.New("127.0.0.1:8000")
+if err != nil {
+    return err
+}
+defer server.Close()
+
+ctx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
+defer cancel()
+result, err := server.DetectHttpRequestWithContext(ctx, request)
+```
+
+Built-in dialing defaults to 3 seconds; `NewWithTimeout` and
+`NewWithPoolSizeWithTimeout` accept a positive dial timeout. To cancel custom
+dialing, use `NewFromSocketFactoryContext[WithPoolSize]` or
+`UpdateSockFactoryContext`. Legacy factories remain supported but must bound
+their own work: the SDK cannot interrupt a function that ignores context.
+Use `UpdateSockErrorHandler` when changing the error hook concurrently.
+
+Constructors connect lazily. Applications that must validate the full pool at
+startup can call `Warmup(ctx)` before serving requests. Warmup returns all leases
+even on partial failure; call `Shutdown(ctx)` to release successful connections
+if startup is aborted. Existing applications do not need to enable warmup.
+
+Idle-connection heartbeats remain enabled by default, run every 20 seconds
+(`T1K_HEARTBEAT_INTERVAL` accepts positive seconds), and have a 3-second I/O
+budget per connection. `SetHeartbeatEnabled(false)` disables future checks;
+an already running check completes within its budget. Disable only when the
+deployment does not require these connection keepalives.
+
+`Close()` is idempotent and waits for borrowed connections. `Shutdown(ctx)`
+also waits gracefully, but interrupts in-flight sockets if its context expires.
+Manual `GetConn`/`GetConnWithContext` users must pair every acquisition with
+`PutConn`. A legacy factory may finish after shutdown; its late socket is closed.
+
+Detection replies without a verdict or with conflicting verdicts now return a
+protocol error. Heartbeat ACK framing remains compatible. Body read errors are
+returned instead of silently omitting the body; replay preserves ownership of
+the original body's `Close`. No new body or protocol size limit is imposed.
+
+`DetectHttpRequest` extracts client and TLS metadata. It uses
+`http.LocalAddrContextKey` for the actual listener endpoint when present, with
+the legacy Host fallback otherwise. Custom detection requests and explicitly
+constructed detection contexts remain responsible for their own metadata.
+
+Health-check statistics should be read through `HealthCheckStats()` rather
+than the compatibility `Stats` pointer during concurrent operation.
+
+## Validation
+
+```sh
+go test -race ./...
+```
 
