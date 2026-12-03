@@ -21,6 +21,9 @@ type Request interface {
 type HttpRequest struct {
 	req *http.Request
 	dc  *DetectionContext // this is optional
+	// MaxBodySize limits bytes read for detection; zero reads the full body.
+	// Set before detection. The original request retains its complete body.
+	MaxBodySize uint32
 }
 
 func MakeHttpRequest(req *http.Request) *HttpRequest {
@@ -125,7 +128,7 @@ func (r *HttpRequest) Body() (uint32, io.ReadCloser, error) {
 	if r == nil || r.req == nil {
 		return 0, nil, fmt.Errorf("missing HTTP request")
 	}
-	bodyBytes, replay, err := readBody(r.req.Body)
+	bodyBytes, replay, err := readBody(r.req.Body, r.MaxBodySize)
 	r.req.Body = replay
 	if err != nil {
 		return 0, nil, err

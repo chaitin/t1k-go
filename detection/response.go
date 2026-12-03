@@ -20,6 +20,9 @@ type Response interface {
 type HttpResponse struct {
 	rsp *http.Response
 	dc  *DetectionContext // this is a must-have
+	// MaxBodySize limits bytes read for detection; zero reads the full body.
+	// Set before detection. The original response retains its complete body.
+	MaxBodySize uint32
 }
 
 func MakeHttpResponseInCtx(rsp *http.Response, dc *DetectionContext) *HttpResponse {
@@ -67,7 +70,7 @@ func (r *HttpResponse) Body() (uint32, io.ReadCloser, error) {
 	if r == nil || r.rsp == nil {
 		return 0, nil, fmt.Errorf("missing HTTP response")
 	}
-	bodyBytes, replay, err := readBody(r.rsp.Body)
+	bodyBytes, replay, err := readBody(r.rsp.Body, r.MaxBodySize)
 	r.rsp.Body = replay
 	if err != nil {
 		return 0, nil, err

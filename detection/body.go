@@ -13,14 +13,18 @@ type replayBody struct {
 	io.Closer
 }
 
-func readBody(body io.ReadCloser) ([]byte, io.ReadCloser, error) {
+func readBody(body io.ReadCloser, maxSize uint32) ([]byte, io.ReadCloser, error) {
 	if body == nil {
 		return nil, nil, nil
 	}
-	data, err := ioutil.ReadAll(body)
+	var input io.Reader = body
+	if maxSize > 0 {
+		input = io.LimitReader(body, int64(maxSize))
+	}
+	data, err := ioutil.ReadAll(input)
 	var reader io.Reader = bytes.NewReader(data)
-	if err != nil {
-		// Preserve even a partially consumed body when detection fails open.
+	if maxSize > 0 || err != nil {
+		// Preserve the unread suffix after bounded detection or a read error.
 		reader = io.MultiReader(reader, body)
 	}
 	return data, &replayBody{Reader: reader, Closer: body}, err

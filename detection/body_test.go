@@ -97,18 +97,22 @@ func (b *partialBody) Read(p []byte) (int, error) {
 }
 func (b *partialBody) Close() error { b.closed++; return nil }
 func TestBodyReadFailurePreservesConsumedPrefix(t *testing.T) {
-	original := &partialBody{}
-	req, _ := http.NewRequest("POST", "http://example.com/", original)
-	if _, _, err := MakeHttpRequest(req).Body(); !errors.Is(err, partialReadError) {
-		t.Fatalf("error=%v", err)
-	}
-	replay, err := io.ReadAll(req.Body)
-	if err != nil || !bytes.Equal(replay, []byte("prefixsuffix")) {
-		t.Fatalf("body=%q err=%v", replay, err)
-	}
-	req.Body.Close()
-	if original.closed != 1 {
-		t.Fatalf("original closes=%d", original.closed)
+	for _, limit := range []uint32{0, 20} {
+		original := &partialBody{}
+		req, _ := http.NewRequest("POST", "http://example.com/", original)
+		wrapped := MakeHttpRequest(req)
+		wrapped.MaxBodySize = limit
+		if _, _, err := wrapped.Body(); !errors.Is(err, partialReadError) {
+			t.Fatalf("error=%v", err)
+		}
+		replay, err := io.ReadAll(req.Body)
+		if err != nil || !bytes.Equal(replay, []byte("prefixsuffix")) {
+			t.Fatalf("body=%q err=%v", replay, err)
+		}
+		req.Body.Close()
+		if original.closed != 1 {
+			t.Fatalf("original closes=%d", original.closed)
+		}
 	}
 }
 func TestResponseRequiresRequestContext(t *testing.T) {
@@ -116,6 +120,70 @@ func TestResponseRequiresRequestContext(t *testing.T) {
 		rsp := MakeHttpResponseInCtx(&http.Response{}, dc)
 		if _, err := rsp.RequestHeader(); err == nil {
 			t.Fatal("missing request accepted")
+		}
+	}
+}
+
+func TestBodyLimitPreservesUnreadSuffixAndCloseOwnership(t *testing.T) {
+	for _, kind := range []string{"request", "response"} {
+		for _, test := range []struct {
+			name    string
+			payload string
+			limit   uint32
+		}{
+			{name: "unlimited", payload: "prefix-suffix"},
+			{name: "truncated", payload: "prefix-suffix", limit: 6},
+			{name: "exact", payload: "prefix", limit: 6},
+			{name: "short", payload: "pre", limit: 6},
+			{name: "empty", limit: 6},
+		} {
+			t.Run(kind+"/"+test.name, func(t *testing.T) {
+				source := strings.NewReader(test.payload)
+				original := &trackedBody{Reader: source}
+				var get func() (uint32, io.ReadCloser, error)
+				var replay func() io.ReadCloser
+				if kind == "request" {
+					req, _ := http.NewRequest("POST", "http://example.com/", original)
+					wrapped := MakeHttpRequest(req)
+					wrapped.MaxBodySize = test.limit
+					get = wrapped.Body
+					replay = func() io.ReadCloser { return req.Body }
+				} else {
+					rsp := &http.Response{Body: original}
+					wrapped := MakeHttpResponseInCtx(rsp, New())
+					wrapped.MaxBodySize = test.limit
+					get = wrapped.Body
+					replay = func() io.ReadCloser { return rsp.Body }
+				}
+				want := test.payload
+				if test.limit > 0 && len(want) > int(test.limit) {
+					want = want[:test.limit]
+				}
+				// Re-reading the adapter must replay the same prefix, without
+				// consuming more of the original stream.
+				for i := 0; i < 2; i++ {
+					size, body, err := get()
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := io.ReadAll(body)
+					body.Close()
+					if err != nil || string(data) != want || size != uint32(len(want)) {
+						t.Fatalf("body=%q size=%d err=%v", data, size, err)
+					}
+					if source.Len() != len(test.payload)-len(want) || original.closed != 0 {
+						t.Fatalf("unread=%d closes=%d", source.Len(), original.closed)
+					}
+				}
+				forwarded, err := io.ReadAll(replay())
+				if err != nil || string(forwarded) != test.payload {
+					t.Fatalf("forwarded=%q err=%v", forwarded, err)
+				}
+				replay().Close()
+				if original.closed != 1 {
+					t.Fatalf("original closes=%d", original.closed)
+				}
+			})
 		}
 	}
 }

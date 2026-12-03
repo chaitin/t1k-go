@@ -55,7 +55,25 @@ Manual `GetConn`/`GetConnWithContext` users must pair every acquisition with
 Detection replies without a verdict or with conflicting verdicts now return a
 protocol error. Heartbeat ACK framing remains compatible. Body read errors are
 returned instead of silently omitting the body; replay preserves ownership of
-the original body's `Close`. No new body or protocol size limit is imposed.
+the original body's `Close`. Body detection remains unlimited by default;
+no new protocol reply size limit is imposed.
+
+HTTP request and response adapters expose `MaxBodySize` (bytes, `uint32`). Set it
+before detection; zero preserves full-body detection. For example, set
+`wrapped.MaxBodySize = 1 << 20` on the `*detection.HttpRequest` returned by
+`MakeHttpRequest` / `MakeHttpRequestInCtx`, or on `*detection.HttpResponse` from
+`MakeHttpResponseInCtx`, to inspect at most 1 MiB. Context-aware HTTP callers can
+use `MakeContextWithRequest`, set `dc.Request.(*detection.HttpRequest).MaxBodySize`,
+then call `DetectRequestInCtxWithContext`. The convenience `DetectHttpRequest`
+methods retain their unlimited default; custom `Request`/`Response` implementations
+control their own body reads.
+
+A positive limit reads only the prefix, without probing or draining the suffix.
+Reaching the limit is not a detection error. The original HTTP body is restored
+as the consumed prefix followed by the unread stream, and remains owned by the
+HTTP caller. Forwarding can therefore transmit the complete body after detection.
+Bytes beyond the limit are not inspected. Headers remain intact, including an
+original Content-Length larger than the detected prefix.
 
 `DetectHttpRequest` extracts client and TLS metadata. It uses
 `http.LocalAddrContextKey` for the actual listener endpoint when present, with
