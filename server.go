@@ -201,6 +201,15 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 			s.leases.Add(1)
 			s.notifyAvailable()
 			s.poolLock.Unlock()
+			// Inspect only native TCP sockets, without unwrapping TLS/custom
+			// connections whose protocol data may be buffered above the fd.
+			if socket, ok := c.getSocket().(*net.TCPConn); ok && idleTCPConnError(socket) != nil {
+				c.Close()
+				s.PutConn(c)
+				// No new detection has been written. Prefer another healthy idle
+				// socket before dialing, still under the acquisition deadline.
+				continue
+			}
 			return c, nil
 		default:
 		}

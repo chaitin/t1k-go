@@ -50,6 +50,15 @@ The business connection pool no longer sends periodic heartbeats;
 through `UpdateHealthCheckConfig` use separate connections. Explicit connection
 `Heartbeat()` calls retain a 3-second budget.
 
+Before reusing a native TCP connection on Linux, macOS, BSD and Solaris, the
+pool performs a nonblocking peek for an already received FIN/RST. Closed idle
+connections are discarded before any new detection is sent. The pool prefers
+other healthy idle connections, then dials within the original deadline and
+pool capacity. This does not send heartbeat traffic
+or consume response bytes. A peer can still close after the check. Other
+platforms and custom/wrapped connections retain transport-error handling;
+the SDK does not unwrap TLS or custom protocols to inspect their raw socket.
+
 Detection on a reused connection reconnects once only if a transport write fails
 before any bytes have been written during that call. Reconnection and the second
 attempt share the original deadline and pool capacity reservation. Any partial
