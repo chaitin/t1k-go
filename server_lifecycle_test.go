@@ -204,6 +204,54 @@ func TestTransportPoolWaitHonorsContext(t *testing.T) {
 	}
 }
 
+func TestPoolNotificationKeepsReleasedCapacityAvailable(t *testing.T) {
+	const size = 3
+	s, _ := newTransportServer(t, size)
+	var held []*conn
+	for i := 0; i < size; i++ {
+		c, err := s.GetConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	acquired := make(chan error, size)
+	var workers sync.WaitGroup
+	for i := 0; i < size; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			c, err := s.GetConnWithContext(ctx)
+			acquired <- err
+			if err == nil {
+				<-release
+				s.PutConn(c)
+			}
+		}()
+	}
+	// Release the pool in one batch. Notifications may coalesce, but all
+	// three waiters must acquire before any of them returns its lease.
+	for _, c := range held {
+		s.PutConn(c)
+	}
+	for i := 0; i < size; i++ {
+		select {
+		case err := <-acquired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("released capacity remained idle while borrowers waited")
+		}
+	}
+	// Join workers after releasing them, before the server cleanup runs.
+	t.Cleanup(workers.Wait)
+}
+
 func TestTransportContextFactoryHonorsCancellation(t *testing.T) {
 	s, err := NewFromSocketFactoryContextWithPoolSize(func(ctx context.Context) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }, 1)
 	if err != nil {

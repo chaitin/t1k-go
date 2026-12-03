@@ -7,8 +7,32 @@ import (
 	protocol "github.com/chaitin/t1k-go/t1k"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
+
+func TestVerdictLengthRejectedBeforePayloadRead(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		var data []byte
+		if !first {
+			data = parserFrame(protocol.TAG_CONTEXT|protocol.MASK_FIRST, "{}")
+		}
+		tag := protocol.TAG_HEADER | protocol.MASK_LAST
+		if first {
+			tag |= protocol.MASK_FIRST
+		}
+		data = append(data, protocol.MakeHeader(tag, ^uint32(0)).Serialize()...)
+		const payload = "unread payload"
+		data = append(data, payload...)
+		reader := bytes.NewReader(data)
+		if _, err := readDetectionResult(reader); err == nil || !strings.Contains(err.Error(), "len(T1K_HEADER) != 1") {
+			t.Fatalf("first=%v: err=%v", first, err)
+		}
+		if reader.Len() != len(payload) {
+			t.Fatal("invalid verdict payload was read before checking its length")
+		}
+	}
+}
 
 func parserFrame(tag protocol.Tag, body string) []byte {
 	var out bytes.Buffer

@@ -11,6 +11,16 @@ context; the other legacy methods use a 60-second default budget. New
 `DetectWithContext` methods accept an execution context separately from the
 protocol's `detection.DetectionContext`. An explicit caller deadline is preserved.
 
+The built-in HTTP adapters buffer the body before borrowing a WAF connection,
+so a slow HTTP upload or upstream response does not occupy the detection pool
+or delay SDK shutdown. Configure HTTP transport read timeouts (for example,
+`http.Server.ReadTimeout`) to bound that input read. A detection context only
+interrupts pool waiting, dialing and WAF socket I/O; it cannot interrupt an
+arbitrary caller-owned body reader. If its deadline expires during buffering,
+the SDK returns the context error once the body read finishes, without sending
+the detection. Custom `Request`/`Response` implementations and manual `GetConn`
+users remain responsible for input I/O performed while holding a connection.
+
 ```go
 server, err := t1k.New("127.0.0.1:8000")
 if err != nil {
@@ -57,6 +67,10 @@ protocol error. Heartbeat ACK framing remains compatible. Body read errors are
 returned instead of silently omitting the body; replay preserves ownership of
 the original body's `Close`. Body detection remains unlimited by default;
 no new protocol reply size limit is imposed.
+The one-byte verdict length is checked before its payload is read. T1K 3.0
+defines variable payload lengths as uint32 without a smaller application
+limit; enforcing a smaller reply budget would require an agreed SDK policy,
+not a wire-format change.
 
 HTTP request and response adapters expose `MaxBodySize` (bytes, `uint32`). Set it
 before detection; zero preserves full-body detection. For example, set

@@ -139,17 +139,19 @@ func readResult(r io.Reader, requireHeader bool) (*detection.Result, error) {
 	var ret detection.Result
 	hasHeader := false
 	parseSection := func(sec t1k.Section) error {
+		// T1K defines the verdict as one char. Check the advertised length
+		// before reading its payload; other tags have variable-size payloads.
+		tag := sec.Header().Tag.Strip()
+		if tag == t1k.TAG_HEADER && sec.Header().Size != 1 {
+			return fmt.Errorf("len(T1K_HEADER) != 1")
+		}
 		var buf bytes.Buffer
 		err := sec.WriteBody(&buf)
 		if err != nil {
 			return misc.ErrorWrap(err, "")
 		}
-		tag := sec.Header().Tag.Strip()
 		switch tag {
 		case t1k.TAG_HEADER:
-			if len(buf.Bytes()) != 1 {
-				return fmt.Errorf("len(T1K_HEADER) != 1")
-			}
 			if hasHeader && ret.Head != buf.Bytes()[0] {
 				return fmt.Errorf("conflicting T1K_HEADER verdicts")
 			}
@@ -172,7 +174,7 @@ func readResult(r io.Reader, requireHeader bool) (*detection.Result, error) {
 		}
 		return nil
 	}
-	sec, err := t1k.ReadFullSection(r)
+	sec, err := t1k.ReadSection(r)
 	if err != nil {
 		return nil, misc.ErrorWrap(err, "")
 	}

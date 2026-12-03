@@ -140,8 +140,14 @@ func (s *Server) callSockFactory(ctx context.Context) (net.Conn, error) {
 }
 
 func (s *Server) notifyAvailable() {
-	close(s.available)
-	s.available = make(chan struct{})
+	// Coalesce notifications and wake one waiter. A borrower passes the
+	// notification on if idle connections or unreserved capacity remain.
+	if !s.closed && (len(s.poolCh) > 0 || s.count < s.poolSize) {
+		select {
+		case s.available <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *Server) GetConn() (*conn, error) { return s.GetConnWithContext(context.Background()) }
@@ -174,10 +180,12 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
 	defer cancel()
 	for {
+		s.poolLock.Lock()
 		if err := ctx.Err(); err != nil {
+			s.notifyAvailable()
+			s.poolLock.Unlock()
 			return nil, err
 		}
-		s.poolLock.Lock()
 		if s.closed {
 			s.poolLock.Unlock()
 			return nil, ErrClosed
@@ -191,6 +199,7 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 			c.mu.Unlock()
 			s.connections[c] = true
 			s.leases.Add(1)
+			s.notifyAvailable()
 			s.poolLock.Unlock()
 			return c, nil
 		default:
@@ -200,6 +209,7 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 			s.count++
 			s.connections[c] = true
 			s.leases.Add(1)
+			s.notifyAvailable()
 			s.poolLock.Unlock()
 			if err := c.connect(ctx); err != nil {
 				s.PutConn(c)
@@ -207,14 +217,13 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 			}
 			return c, nil
 		}
-		available := s.available
 		s.poolLock.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-s.closeCh:
 			return nil, ErrClosed
-		case <-available:
+		case <-s.available:
 		}
 	}
 }
@@ -266,7 +275,7 @@ func newServer(factory func() (net.Conn, error), factoryContext SocketFactoryCon
 	}
 	s := &Server{socketFactory: factory, socketFactoryContext: factoryContext,
 		poolCh: make(chan *conn, poolSize), poolSize: int64(poolSize), connections: make(map[*conn]bool),
-		available: make(chan struct{}), closeCh: make(chan struct{}), shutdownDone: make(chan struct{}), healthCheck: healthCheck}
+		available: make(chan struct{}, 1), closeCh: make(chan struct{}), shutdownDone: make(chan struct{}), healthCheck: healthCheck}
 	go s.healthCheck.Run()
 	return s, nil
 }
@@ -304,6 +313,15 @@ func (s *Server) DetectRequestInCtx(dc *detection.DetectionContext) (*detection.
 func (s *Server) DetectRequestInCtxWithContext(ctx context.Context, dc *detection.DetectionContext) (*detection.Result, error) {
 	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
 	defer cancel()
+	if dc != nil {
+		request, err := s.prepareRequestBody(ctx, dc.Request)
+		if err != nil {
+			return nil, err
+		}
+		original := dc.Request
+		dc.Request = request
+		defer func() { dc.Request = original }()
+	}
 	c, err := s.GetConnWithContext(ctx)
 	if err != nil {
 		return nil, err
@@ -317,6 +335,15 @@ func (s *Server) DetectResponseInCtx(dc *detection.DetectionContext) (*detection
 func (s *Server) DetectResponseInCtxWithContext(ctx context.Context, dc *detection.DetectionContext) (*detection.Result, error) {
 	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
 	defer cancel()
+	if dc != nil {
+		response, err := s.prepareResponseBody(ctx, dc.Response)
+		if err != nil {
+			return nil, err
+		}
+		original := dc.Response
+		dc.Response = response
+		defer func() { dc.Response = original }()
+	}
 	c, err := s.GetConnWithContext(ctx)
 	if err != nil {
 		return nil, err
@@ -330,6 +357,19 @@ func (s *Server) Detect(dc *detection.DetectionContext) (*detection.Result, *det
 func (s *Server) DetectWithContext(ctx context.Context, dc *detection.DetectionContext) (*detection.Result, *detection.Result, error) {
 	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
 	defer cancel()
+	if dc != nil {
+		request, err := s.prepareRequestBody(ctx, dc.Request)
+		if err != nil {
+			return nil, nil, err
+		}
+		response, err := s.prepareResponseBody(ctx, dc.Response)
+		if err != nil {
+			return nil, nil, err
+		}
+		originalRequest, originalResponse := dc.Request, dc.Response
+		dc.Request, dc.Response = request, response
+		defer func() { dc.Request, dc.Response = originalRequest, originalResponse }()
+	}
 	c, err := s.GetConnWithContext(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -345,14 +385,11 @@ func (s *Server) DetectHttpRequest(req *http.Request) (*detection.Result, error)
 	return s.DetectHttpRequestWithContext(ctx, req)
 }
 func (s *Server) DetectHttpRequestWithContext(ctx context.Context, req *http.Request) (*detection.Result, error) {
-	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
-	defer cancel()
-	c, err := s.GetConnWithContext(ctx)
+	dc, err := detection.MakeContextWithRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	defer s.PutConn(c)
-	return c.detectHttpRequest(ctx, req)
+	return s.DetectRequestInCtxWithContext(ctx, dc)
 }
 func (s *Server) DetectRequest(req detection.Request) (*detection.Result, error) {
 	return s.DetectRequestWithContext(context.Background(), req)
@@ -360,6 +397,10 @@ func (s *Server) DetectRequest(req detection.Request) (*detection.Result, error)
 func (s *Server) DetectRequestWithContext(ctx context.Context, req detection.Request) (*detection.Result, error) {
 	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
 	defer cancel()
+	req, err := s.prepareRequestBody(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	c, err := s.GetConnWithContext(ctx)
 	if err != nil {
 		return nil, err
