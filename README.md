@@ -35,11 +35,17 @@ startup can call `Warmup(ctx)` before serving requests. Warmup returns all lease
 even on partial failure; call `Shutdown(ctx)` to release successful connections
 if startup is aborted. Existing applications do not need to enable warmup.
 
-Idle-connection heartbeats remain enabled by default, run every 20 seconds
-(`T1K_HEARTBEAT_INTERVAL` accepts positive seconds), and have a 3-second I/O
-budget per connection. `SetHeartbeatEnabled(false)` disables future checks;
-an already running check completes within its budget. Disable only when the
-deployment does not require these connection keepalives.
+The business connection pool no longer sends periodic heartbeats;
+`T1K_HEARTBEAT_INTERVAL` has no effect. Optional service health checks configured
+through `UpdateHealthCheckConfig` use separate connections. Explicit connection
+`Heartbeat()` calls retain a 3-second budget.
+
+Detection on a reused connection reconnects once only if a transport write fails
+before any bytes have been written during that call. Reconnection and the second
+attempt share the original deadline and pool capacity reservation. Any partial
+write or response read failure is returned without retrying, so a detection that
+may already have reached the server is never submitted again. Fresh-connection
+failures, input errors, protocol errors and canceled calls are not retried.
 
 `Close()` is idempotent and waits for borrowed connections. `Shutdown(ctx)`
 also waits gracefully, but interrupts in-flight sockets if its context expires.

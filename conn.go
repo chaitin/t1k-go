@@ -16,6 +16,7 @@ type conn struct {
 	mu     sync.Mutex // protects socket against concurrent shutdown
 	socket net.Conn
 	server *Server
+	reused bool // protected by mu; set when borrowed from the idle pool
 }
 
 func makeConn(socket net.Conn, server *Server) *conn { return &conn{socket: socket, server: server} }
@@ -33,6 +34,7 @@ func (c *conn) connect(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.socket = socket
+	c.reused = false
 	c.mu.Unlock()
 	return nil
 }
@@ -91,25 +93,64 @@ func (c *conn) withSocket(ctx context.Context, timeout time.Duration, operation 
 	return err
 }
 
+// detectionSocket tracks bytes accepted by the transport, including partial
+// writes. Only a failed write with zero total bytes permits a safe retry.
+type detectionSocket struct {
+	net.Conn
+	written     int64
+	writeFailed bool
+}
+
+func (s *detectionSocket) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	s.written += int64(n)
+	if err != nil {
+		s.writeFailed = true
+	}
+	return n, err
+}
+
+func (c *conn) withDetectionSocket(ctx context.Context, operation func(net.Conn) error) error {
+	ctx, cancel := boundedContext(ctx, DefaultDetectTimeout)
+	defer cancel()
+	c.mu.Lock()
+	reused := c.reused
+	c.mu.Unlock()
+	var tracked *detectionSocket
+	err := c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error {
+		tracked = &detectionSocket{Conn: socket}
+		return operation(tracked)
+	})
+	if err == nil || !reused || tracked == nil || !tracked.writeFailed || tracked.written != 0 || ctx.Err() != nil {
+		return err
+	}
+	// withSocket has closed the failed socket. Keep this lease's capacity
+	// reservation while replacing it, including in a pool of size one.
+	if err := c.connect(ctx); err != nil {
+		return err
+	}
+	return c.withSocket(ctx, DefaultDetectTimeout, operation)
+}
+
 func (c *conn) DetectRequestInCtx(dc *detection.DetectionContext) (*detection.Result, error) {
 	return c.detectRequestInCtx(context.Background(), dc)
 }
 func (c *conn) detectRequestInCtx(ctx context.Context, dc *detection.DetectionContext) (ret *detection.Result, err error) {
-	err = c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error { var e error; ret, e = DetectRequestInCtx(socket, dc); return e })
+	err = c.withDetectionSocket(ctx, func(socket net.Conn) error { var e error; ret, e = DetectRequestInCtx(socket, dc); return e })
 	return
 }
 func (c *conn) DetectResponseInCtx(dc *detection.DetectionContext) (*detection.Result, error) {
 	return c.detectResponseInCtx(context.Background(), dc)
 }
 func (c *conn) detectResponseInCtx(ctx context.Context, dc *detection.DetectionContext) (ret *detection.Result, err error) {
-	err = c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error { var e error; ret, e = DetectResponseInCtx(socket, dc); return e })
+	err = c.withDetectionSocket(ctx, func(socket net.Conn) error { var e error; ret, e = DetectResponseInCtx(socket, dc); return e })
 	return
 }
 func (c *conn) Detect(dc *detection.DetectionContext) (*detection.Result, *detection.Result, error) {
 	return c.detect(context.Background(), dc)
 }
 func (c *conn) detect(ctx context.Context, dc *detection.DetectionContext) (req, rsp *detection.Result, err error) {
-	err = c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error { var e error; req, rsp, e = Detect(socket, dc); return e })
+	err = c.withDetectionSocket(ctx, func(socket net.Conn) error { var e error; req, rsp, e = Detect(socket, dc); return e })
 	return
 }
 func (c *conn) DetectHttpRequest(req *http.Request) (*detection.Result, error) {
@@ -120,20 +161,20 @@ func (c *conn) DetectHttpRequest(req *http.Request) (*detection.Result, error) {
 	return c.detectHttpRequest(ctx, req)
 }
 func (c *conn) detectHttpRequest(ctx context.Context, req *http.Request) (ret *detection.Result, err error) {
-	err = c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error { var e error; ret, e = DetectHttpRequest(socket, req); return e })
+	err = c.withDetectionSocket(ctx, func(socket net.Conn) error { var e error; ret, e = DetectHttpRequest(socket, req); return e })
 	return
 }
 func (c *conn) DetectRequest(req detection.Request) (*detection.Result, error) {
 	return c.detectRequest(context.Background(), req)
 }
 func (c *conn) detectRequest(ctx context.Context, req detection.Request) (ret *detection.Result, err error) {
-	err = c.withSocket(ctx, DefaultDetectTimeout, func(socket net.Conn) error { var e error; ret, e = DetectRequest(socket, req); return e })
+	err = c.withDetectionSocket(ctx, func(socket net.Conn) error { var e error; ret, e = DetectRequest(socket, req); return e })
 	return
 }
 func (c *conn) Heartbeat() {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultHeartbeatTimeout)
 	defer cancel()
-	// Background heartbeats can stop immediately when graceful shutdown begins.
+	// Explicit heartbeats stop when graceful shutdown begins.
 	done := make(chan struct{})
 	joined := make(chan struct{})
 	go func() {

@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
-	"strconv"
 	"sync"
 	"time"
 
@@ -15,7 +13,7 @@ import (
 
 const (
 	DEFAULT_POOL_SIZE       = 8
-	HEARTBEAT_INTERVAL      = 20
+	HEARTBEAT_INTERVAL      = 20 // Deprecated: the pool no longer sends periodic heartbeats.
 	DefaultDetectTimeout    = 60 * time.Second
 	DefaultConnectTimeout   = 3 * time.Second
 	DefaultHeartbeatTimeout = 3 * time.Second
@@ -38,12 +36,10 @@ type Server struct {
 	connections          map[*conn]bool // true while borrowed, false while idle
 	available            chan struct{}
 	closed               bool
-	heartbeatDisabled    bool
 	closeCh              chan struct{}
 	shutdownOnce         sync.Once
 	shutdownDone         chan struct{}
 	leases               sync.WaitGroup
-	heartbeat            sync.WaitGroup
 	healthCheck          *HealthCheckService
 }
 
@@ -190,6 +186,9 @@ func (s *Server) GetConnWithContext(ctx context.Context) (*conn, error) {
 		// Dequeue and lease registration must be atomic with shutdown.
 		select {
 		case c := <-s.poolCh:
+			c.mu.Lock()
+			c.reused = true
+			c.mu.Unlock()
 			s.connections[c] = true
 			s.leases.Add(1)
 			s.poolLock.Unlock()
@@ -248,53 +247,6 @@ func (s *Server) PutConn(c *conn) {
 	s.leases.Done()
 }
 
-func (s *Server) broadcastHeartbeat() {
-	for remaining := len(s.poolCh); remaining > 0; remaining-- {
-		s.poolLock.Lock()
-		if s.closed || s.heartbeatDisabled {
-			s.poolLock.Unlock()
-			return
-		}
-		select {
-		case c := <-s.poolCh:
-			s.connections[c] = true
-			s.leases.Add(1)
-			s.poolLock.Unlock()
-			c.Heartbeat()
-			s.PutConn(c)
-		default:
-			s.poolLock.Unlock()
-			return
-		}
-	}
-}
-
-// SetHeartbeatEnabled controls future pool heartbeats. A heartbeat already in
-// progress is still limited by DefaultHeartbeatTimeout.
-func (s *Server) SetHeartbeatEnabled(enabled bool) {
-	s.poolLock.Lock()
-	s.heartbeatDisabled = !enabled
-	s.poolLock.Unlock()
-}
-
-func (s *Server) runHeartbeatCo() {
-	defer s.heartbeat.Done()
-	interval := HEARTBEAT_INTERVAL
-	if value, err := strconv.Atoi(os.Getenv("T1K_HEARTBEAT_INTERVAL")); err == nil && value > 0 {
-		interval = value
-	}
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.closeCh:
-			return
-		case <-ticker.C:
-			s.broadcastHeartbeat()
-		}
-	}
-}
-
 func (s *Server) UpdateHealthCheckConfig(config *HealthCheckConfig) error {
 	return s.healthCheck.UpdateConfig(config)
 }
@@ -315,8 +267,6 @@ func newServer(factory func() (net.Conn, error), factoryContext SocketFactoryCon
 	s := &Server{socketFactory: factory, socketFactoryContext: factoryContext,
 		poolCh: make(chan *conn, poolSize), poolSize: int64(poolSize), connections: make(map[*conn]bool),
 		available: make(chan struct{}), closeCh: make(chan struct{}), shutdownDone: make(chan struct{}), healthCheck: healthCheck}
-	s.heartbeat.Add(1)
-	go s.runHeartbeatCo()
 	go s.healthCheck.Run()
 	return s, nil
 }
@@ -445,7 +395,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		for _, c := range idle {
 			c.Close()
 		}
-		go func() { s.healthCheck.Close(); s.heartbeat.Wait(); s.leases.Wait(); close(s.shutdownDone) }()
+		go func() { s.healthCheck.Close(); s.leases.Wait(); close(s.shutdownDone) }()
 	})
 	select {
 	case <-s.shutdownDone:
