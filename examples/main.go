@@ -42,5 +42,6 @@ func main() {
 		}
 		_, _ = w.Write([]byte("allowed"))
 	})
-	_ = http.ListenAndServe(":80", nil)
+	// Bound client body reads separately from the WAF detection timeout.
+	_ = (&http.Server{Addr: ":80", ReadTimeout: 60 * time.Second}).ListenAndServe()
 }

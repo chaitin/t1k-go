@@ -2,7 +2,9 @@ package detection
 
 import (
 	"errors"
+	"net"
 	"net/http"
+	"strconv"
 
 	"github.com/chaitin/t1k-go/misc"
 )
@@ -58,6 +60,15 @@ func MakeContextWithRequest(req *http.Request) (*DetectionContext, error) {
 	localPort, err := wrapReq.GetUpstreamPort()
 	if err != nil {
 		return nil, err
+	}
+	// net/http servers expose the actual listener endpoint in the request
+	// context. Retain the legacy Host fallback when that information is absent.
+	if local, ok := req.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if host, port, err := net.SplitHostPort(local.String()); err == nil {
+			if value, err := strconv.ParseUint(port, 10, 16); err == nil {
+				localAddr, localPort = host, uint16(value)
+			}
+		}
 	}
 
 	scheme := "http"

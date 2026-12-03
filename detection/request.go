@@ -21,6 +21,9 @@ type Request interface {
 type HttpRequest struct {
 	req *http.Request
 	dc  *DetectionContext // this is optional
+	// MaxBodySize limits bytes read for detection; zero reads the full body.
+	// Set before detection. The original request retains its complete body.
+	MaxBodySize uint32
 }
 
 func MakeHttpRequest(req *http.Request) *HttpRequest {
@@ -33,6 +36,9 @@ func MakeHttpRequestInCtx(req *http.Request, dc *DetectionContext) *HttpRequest 
 	ret := &HttpRequest{
 		req: req,
 		dc:  dc,
+	}
+	if dc == nil {
+		return ret
 	}
 	dc.Request = ret
 
@@ -86,6 +92,9 @@ func (r *HttpRequest) GetRemotePort() (uint16, error) {
 }
 
 func (r *HttpRequest) Header() ([]byte, error) {
+	if r == nil || r.req == nil || r.req.URL == nil {
+		return nil, fmt.Errorf("missing HTTP request or URL")
+	}
 	var buf bytes.Buffer
 	proto := r.req.Proto
 	if r.dc != nil {
@@ -116,11 +125,14 @@ func (r *HttpRequest) Header() ([]byte, error) {
 }
 
 func (r *HttpRequest) Body() (uint32, io.ReadCloser, error) {
-	bodyBytes, err := io.ReadAll(r.req.Body)
+	if r == nil || r.req == nil {
+		return 0, nil, fmt.Errorf("missing HTTP request")
+	}
+	bodyBytes, replay, err := readBody(r.req.Body, r.MaxBodySize)
+	r.req.Body = replay
 	if err != nil {
 		return 0, nil, err
 	}
-	r.req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	return uint32(len(bodyBytes)), io.NopCloser(bytes.NewReader(bodyBytes)), nil
 }
 
