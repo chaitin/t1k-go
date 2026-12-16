@@ -3,6 +3,7 @@ package t1k
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -252,16 +253,36 @@ func (s *Server) PutConn(c *conn) {
 			c.Close()
 		}
 	}
+	overflow := false
+	idleLen, poolSize := 0, s.poolSize
 	if s.closed || c.getSocket() == nil {
 		delete(s.connections, c)
 		s.count--
 		c.Close()
 	} else {
 		s.connections[c] = false
-		s.poolCh <- c
+		// Never block while holding poolLock: if the idle channel were full,
+		// a blocking send would keep the lock forever and every later
+		// GetConn/PutConn/detection of this Server would wait on it with no
+		// deadline. The pool accounting should make this impossible, so drop
+		// the extra connection instead, resync count with the registry (the
+		// extra one may never have been counted), and close and log it after
+		// releasing the lock.
+		select {
+		case s.poolCh <- c:
+		default:
+			delete(s.connections, c)
+			s.count = int64(len(s.connections))
+			overflow = true
+			idleLen = len(s.poolCh)
+		}
 	}
 	s.notifyAvailable()
 	s.poolLock.Unlock()
+	if overflow {
+		c.Close()
+		log.Printf("t1k pool invariant violated: idle pool full on return (%d of %d), connection closed", idleLen, poolSize)
+	}
 	s.leases.Done()
 }
 
